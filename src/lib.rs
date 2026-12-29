@@ -1,0 +1,10 @@
+pub mod app;
+pub mod browser;
+pub mod catalog;
+pub mod cli;
+pub mod config;
+pub mod errors;
+pub mod installer;
+pub mod search;
+pub mod tui;
+pub mod utils;

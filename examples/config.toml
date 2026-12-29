@@ -1,0 +1,70 @@
+# SitePier Example Configuration
+# Default location: ${XDG_CONFIG_HOME:-~/.config}/sitepier/config.toml
+#
+# Unknown user keys and comments are preserved automatically when SitePier saves settings.
+
+[theme]
+# Terminal-native palette modes (no hardcoded RGB; preserves terminal transparency and dynamic themes):
+#   "terminal"          — Default: Color::Reset + standard ANSI slots 0..=15
+#   "terminal-material" — Color::Reset + ANSI + Material 3 slots 243 (primary), 244 (error), 245 (border)
+#   "terminal-minimal"  — Low-visual-noise terminal palette
+#   "terminal-contrast" — Higher-emphasis ANSI palette
+preset = "terminal"
+# Optional terminal-native color slot overrides ("reset", ANSI name, or 0..=255 index):
+# primary = "4"
+# secondary = "6"
+# accent = "5"
+# background = "reset"
+# surface = "reset"
+# text = "reset"
+# muted = "8"
+# success = "2"
+# warning = "3"
+# error = "1"
+# border = "8"
+
+[browser]
+# Preferred default browser ID (optional; omit to auto-select best standalone browser)
+# Supported IDs: "chromium", "google-chrome", "brave", "microsoft-edge", "vivaldi", "firefox", "librewolf"
+# default = "chromium"
+
+# Opt-in isolated Chromium profiles stored under ~/.local/share/sitepier/apps/<id>/profile.
+# Defaults to false so shared browser profiles are never altered.
+use_isolated_profiles = false
+
+# Per-application browser overrides:
+[browser.per_app]
+# youtube = "google-chrome"
+# outlook = "firefox"
+
+[search]
+# Minimum Damerau-Levenshtein fuzzy similarity score in [0.1, 1.0].
+# Lower values are more tolerant of misspellings.
+fuzzy_threshold = 0.52
+# Maximum search results to return (0 = unlimited)
+max_results = 50
+# Include application descriptions during keyword search
+match_descriptions = true
+
+[icons]
+# Primary PNG resolution referenced in .desktop entries
+preferred_size = 256
+# Additional hicolor icon theme sizes generated alongside the primary PNG
+extra_sizes = [64, 128]
+# SVG-to-PNG converter backend: "auto", "builtin", "rsvg-convert", "magick", "inkscape"
+converter = "auto"
+# Network timeout (seconds) when fetching official remote icons
+download_timeout_secs = 15
+# Generate a clearly marked unofficial vector fallback icon when offline/unavailable
+allow_generated_fallback = true
+
+[keybindings]
+search = "/"
+install = "i"
+launch = "l"
+remove = "d"
+add = "a"
+edit = "e"
+settings = "s"
+help = "?"
+quit = "q"
