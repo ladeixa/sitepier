@@ -36,6 +36,18 @@ pub enum SitePierError {
     #[error("Invalid or unsafe SVG content: {0}")]
     InvalidSvg(String),
 
+    #[error("Invalid icon data URI: {0}")]
+    InvalidDataUri(String),
+
+    #[error("Unsupported icon image format: {0}")]
+    UnsupportedImageFormat(String),
+
+    #[error("Icon file '{path}' cannot be loaded: {reason}")]
+    IconFileError { path: PathBuf, reason: String },
+
+    #[error("Invalid icon source: {0}")]
+    InvalidIconSource(String),
+
     #[error("SVG to PNG conversion failed: {0}")]
     IconConversionFailed(String),
 

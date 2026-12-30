@@ -28,12 +28,26 @@ pub struct IconSource {
     pub fallback_urls: Vec<String>,
     /// Optional local file path (used for custom websites with a user-chosen icon).
     pub local_path: Option<String>,
+    /// Optional inline SVG markup or `data:image/...` URI supplied directly by the user.
+    #[serde(default)]
+    pub inline_source: Option<String>,
     /// Human-readable attribution / source description.
     #[serde(default)]
     pub source_label: String,
     /// Accent color hex (e.g. "#FF0000") used only for clearly marked generated fallback icons.
     #[serde(default = "default_accent")]
     pub fallback_accent: String,
+}
+
+impl IconSource {
+    /// Return the editable user-facing representation of this icon source for forms.
+    pub fn editable_source(&self) -> String {
+        self.inline_source
+            .clone()
+            .or_else(|| self.local_path.clone())
+            .or_else(|| self.primary_url.clone())
+            .unwrap_or_default()
+    }
 }
 
 fn default_accent() -> String {
@@ -46,6 +60,7 @@ impl Default for IconSource {
             primary_url: None,
             fallback_urls: Vec::new(),
             local_path: None,
+            inline_source: None,
             source_label: "Custom / Generated fallback".to_string(),
             fallback_accent: default_accent(),
         }

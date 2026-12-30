@@ -8,8 +8,8 @@ use ratatui::Frame;
 
 use crate::tui::layout::{centered_rect, compute_dashboard, MIN_HEIGHT, MIN_WIDTH};
 use crate::tui::state::{
-    AliasInputMode, AliasManagerState, AppFormState, FocusPane, Modal, NoticeLevel, SettingsState,
-    TuiState,
+    AliasInputMode, AliasManagerState, AppFormState, FocusPane, IconValidationState, Modal,
+    NoticeLevel, SettingsState, TuiState,
 };
 use crate::tui::theme::THEME_PRESETS;
 use crate::utils::validation::validate_url;
@@ -141,7 +141,7 @@ fn render_header(frame: &mut Frame<'_>, state: &TuiState, area: Rect) {
 
 fn render_search_bar(frame: &mut Frame<'_>, state: &TuiState, area: Rect) {
     let focused = state.focus == FocusPane::Search && matches!(state.modal, Modal::None);
-    let content = if state.search_query.is_empty() && !focused {
+    let content = if state.search_input.is_empty() && !focused {
         Line::from(vec![
             Span::styled(" / ", state.theme.keycap()),
             Span::styled(
@@ -150,24 +150,26 @@ fn render_search_bar(frame: &mut Frame<'_>, state: &TuiState, area: Rect) {
             ),
         ])
     } else {
-        let cursor = if focused { "▌" } else { "" };
         let matches = state
             .catalog_rows
             .iter()
             .filter(|r| r.app_id.is_some())
             .count();
-        Line::from(vec![
-            Span::styled(" / ", state.theme.keycap()),
-            Span::styled(&state.search_query, Style::default().fg(state.theme.text)),
-            Span::styled(cursor, Style::default().fg(state.theme.primary)),
-            Span::styled(
-                format!(
-                    "   ({matches} match{})",
-                    if matches == 1 { "" } else { "es" }
-                ),
-                state.theme.muted(),
-            ),
-        ])
+        let match_suffix = format!(
+            "   ({matches} match{})",
+            if matches == 1 { "" } else { "es" }
+        );
+        let input_width = (area.width as usize)
+            .saturating_sub(2 + 3 + match_suffix.len())
+            .max(10);
+        let mut spans = vec![Span::styled(" / ", state.theme.keycap())];
+        spans.extend(
+            state
+                .search_input
+                .render_spans(input_width, focused, &state.theme),
+        );
+        spans.push(Span::styled(match_suffix, state.theme.muted()));
+        Line::from(spans)
     };
 
     let title = if focused {
@@ -833,7 +835,7 @@ fn render_remove_all_modal(frame: &mut Frame<'_>, state: &TuiState, count: usize
 }
 
 fn render_app_form_modal(frame: &mut Frame<'_>, state: &TuiState, form: &AppFormState, area: Rect) {
-    let rect = centered_rect(78, 80, 56, 18, area);
+    let rect = centered_rect(82, 86, 58, 20, area);
     frame.render_widget(Clear, rect);
 
     let title = if form.editing_id.is_some() {
@@ -842,9 +844,9 @@ fn render_app_form_modal(frame: &mut Frame<'_>, state: &TuiState, form: &AppForm
         " Add Custom Website "
     };
 
-    let url_hint = if form.url.trim().is_empty() {
+    let url_hint = if form.url.value().trim().is_empty() {
         Span::styled(" (required: http:// or https://)", state.theme.muted())
-    } else if validate_url(&form.url).is_ok() {
+    } else if validate_url(form.url.value()).is_ok() {
         Span::styled(" ✓ valid", state.theme.badge_installed())
     } else {
         Span::styled(" ✗ invalid HTTP/HTTPS URL", state.theme.badge_error())
@@ -861,10 +863,40 @@ fn render_app_form_modal(frame: &mut Frame<'_>, state: &TuiState, form: &AppForm
             .unwrap_or_else(|| "System / Default Browser".to_string())
     };
 
-    let row = |idx: usize, label: &str, value: &str, extra: Option<Span<'static>>| {
+    let inner_w = rect.width.saturating_sub(2) as usize;
+    let label_col_w = 18usize; // "▸ " (2) + label (16)
+
+    let text_row = |idx: usize,
+                    label: &str,
+                    input: &crate::tui::input::TextInput,
+                    extra: Option<Span<'static>>| {
         let active = form.active_field == idx;
         let prefix = if active { "▸ " } else { "  " };
-        let cursor = if active && idx <= 4 { "▌" } else { "" };
+        let label_style = if active {
+            state.theme.title()
+        } else {
+            state.theme.muted()
+        };
+        let extra_len = extra
+            .as_ref()
+            .map(|s| s.content.chars().count())
+            .unwrap_or(0);
+        let viewport = inner_w.saturating_sub(label_col_w + extra_len + 1).max(12);
+
+        let mut spans = vec![
+            Span::styled(prefix, label_style),
+            Span::styled(format!("{label:<16}"), label_style),
+        ];
+        spans.extend(input.render_spans(viewport, active, &state.theme));
+        if let Some(ex) = extra {
+            spans.push(ex);
+        }
+        Line::from(spans)
+    };
+
+    let static_row = |idx: usize, label: &str, value: &str, extra: Option<Span<'static>>| {
+        let active = form.active_field == idx;
+        let prefix = if active { "▸ " } else { "  " };
         let label_style = if active {
             state.theme.title()
         } else {
@@ -874,7 +906,6 @@ fn render_app_form_modal(frame: &mut Frame<'_>, state: &TuiState, form: &AppForm
             Span::styled(prefix, label_style),
             Span::styled(format!("{label:<16}"), label_style),
             Span::styled(value.to_string(), Style::default().fg(state.theme.text)),
-            Span::styled(cursor, Style::default().fg(state.theme.primary)),
         ];
         if let Some(ex) = extra {
             spans.push(ex);
@@ -882,44 +913,81 @@ fn render_app_form_modal(frame: &mut Frame<'_>, state: &TuiState, form: &AppForm
         Line::from(spans)
     };
 
+    let icon_status_line = match &form.icon_validation {
+        IconValidationState::Empty => Line::from(vec![
+            Span::raw("                  "),
+            Span::styled(
+                "Accepts: local path, HTTPS URL, raw <svg>...</svg>, or data:image/... URI",
+                state.theme.muted(),
+            ),
+        ]),
+        IconValidationState::Valid(preview) => Line::from(vec![
+            Span::raw("                  "),
+            Span::styled(
+                format!("✓ {}", preview.summary),
+                state.theme.badge_installed(),
+            ),
+        ]),
+        IconValidationState::Invalid(reason) => Line::from(vec![
+            Span::raw("                  "),
+            Span::styled(format!("✗ {reason}"), state.theme.badge_error()),
+        ]),
+    };
+
     let mut lines = vec![
-        row(0, "Name:", &form.name, None),
-        row(1, "URL:", &form.url, Some(url_hint)),
-        row(2, "Description:", &form.description, None),
-        row(
+        text_row(0, "Name:", &form.name, None),
+        text_row(1, "URL:", &form.url, Some(url_hint)),
+        text_row(2, "Description:", &form.description, None),
+        text_row(
             3,
             "Custom Aliases:",
             &form.aliases,
             Some(Span::styled(" (comma-separated)", state.theme.muted())),
         ),
-        row(
-            4,
-            "Icon Path/URL:",
-            &form.icon_source,
-            Some(Span::styled(" (optional SVG/PNG)", state.theme.muted())),
-        ),
-        row(
-            5,
-            "Browser:",
-            &format!("◀ {browser_name} ▶"),
-            Some(Span::styled(" (←/→)", state.theme.muted())),
-        ),
-        row(
-            6,
-            if form.editing_id.is_some() {
-                "Update Desktop:"
-            } else {
-                "Install Now:"
-            },
-            if form.install_after_save {
-                "[x] Yes (Space to toggle)"
-            } else {
-                "[ ] Catalog only (Space to toggle)"
-            },
-            None,
-        ),
-        Line::from(""),
+        text_row(4, "Icon Source:", &form.icon_source, None),
+        icon_status_line,
     ];
+
+    // Show compact monochrome half-block icon preview when a local/inline/data-URI icon validates.
+    if let IconValidationState::Valid(preview) = &form.icon_validation {
+        if !preview.preview_rows.is_empty() && rect.height >= 22 {
+            for (r_idx, row_str) in preview.preview_rows.iter().enumerate() {
+                let caption = if r_idx == 0 {
+                    "  Preview:"
+                } else {
+                    "          "
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(format!("        {caption}"), state.theme.muted()),
+                    Span::styled(" │", state.theme.border(false)),
+                    Span::styled(row_str.clone(), Style::default().fg(state.theme.primary)),
+                    Span::styled("│", state.theme.border(false)),
+                ]));
+            }
+        }
+    }
+
+    lines.push(static_row(
+        5,
+        "Browser:",
+        &format!("◀ {browser_name} ▶"),
+        Some(Span::styled(" (←/→)", state.theme.muted())),
+    ));
+    lines.push(static_row(
+        6,
+        if form.editing_id.is_some() {
+            "Update Desktop:"
+        } else {
+            "Install Now:"
+        },
+        if form.install_after_save {
+            "[x] Yes (Space to toggle)"
+        } else {
+            "[ ] Catalog only (Space to toggle)"
+        },
+        None,
+    ));
+    lines.push(Line::from(""));
 
     if let Some(err) = &form.error {
         lines.push(Line::from(Span::styled(
@@ -930,10 +998,14 @@ fn render_app_form_modal(frame: &mut Frame<'_>, state: &TuiState, form: &AppForm
     }
 
     lines.push(Line::from(vec![
-        Span::styled("Tab / ↑↓ ", state.theme.keycap()),
-        Span::styled("Next Field   ", state.theme.muted()),
-        Span::styled("Ctrl+S / Enter(last) ", state.theme.keycap()),
-        Span::styled("Save   ", state.theme.muted()),
+        Span::styled("Tab/↑↓ ", state.theme.keycap()),
+        Span::styled("Field  ", state.theme.muted()),
+        Span::styled("Ctrl+S ", state.theme.keycap()),
+        Span::styled("Save  ", state.theme.muted()),
+        Span::styled("Ctrl+A/E/U/K/W ", state.theme.keycap()),
+        Span::styled("Edit  ", state.theme.muted()),
+        Span::styled("Ctrl+V/Z ", state.theme.keycap()),
+        Span::styled("Paste/Undo  ", state.theme.muted()),
         Span::styled("Esc ", state.theme.keycap()),
         Span::styled("Cancel", state.theme.muted()),
     ]));
@@ -945,7 +1017,9 @@ fn render_app_form_modal(frame: &mut Frame<'_>, state: &TuiState, form: &AppForm
         .border_style(state.theme.border(true))
         .style(state.theme.surface());
     frame.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: true }).block(block),
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block),
         rect,
     );
 }
@@ -1016,6 +1090,7 @@ fn render_alias_modal(frame: &mut Frame<'_>, state: &TuiState, am: &AliasManager
     }
     frame.render_stateful_widget(list, chunks[0], &mut ls);
 
+    let input_w = (chunks[1].width as usize).saturating_sub(18).max(12);
     let input_line = match &am.input_mode {
         AliasInputMode::Browse => {
             if let Some(err) = &am.error {
@@ -1030,16 +1105,20 @@ fn render_alias_modal(frame: &mut Frame<'_>, state: &TuiState, am: &AliasManager
                 ))
             }
         }
-        AliasInputMode::Adding => Line::from(vec![
-            Span::styled("New alias: ", state.theme.title()),
-            Span::raw(&am.input_buf),
-            Span::styled("▌", Style::default().fg(state.theme.primary)),
-        ]),
-        AliasInputMode::Editing { original } => Line::from(vec![
-            Span::styled(format!("Edit '{original}' -> "), state.theme.title()),
-            Span::raw(&am.input_buf),
-            Span::styled("▌", Style::default().fg(state.theme.primary)),
-        ]),
+        AliasInputMode::Adding => {
+            let mut spans = vec![Span::styled("New alias: ", state.theme.title())];
+            spans.extend(am.input.render_spans(input_w, true, &state.theme));
+            Line::from(spans)
+        }
+        AliasInputMode::Editing { original } => {
+            let prompt = format!("Edit '{original}' -> ");
+            let w = (chunks[1].width as usize)
+                .saturating_sub(prompt.len() + 2)
+                .max(10);
+            let mut spans = vec![Span::styled(prompt, state.theme.title())];
+            spans.extend(am.input.render_spans(w, true, &state.theme));
+            Line::from(spans)
+        }
     };
     frame.render_widget(Paragraph::new(input_line), chunks[1]);
 
@@ -1273,6 +1352,18 @@ fn render_help_modal(frame: &mut Frame<'_>, state: &TuiState, area: Rect) {
             kb.edit
         )),
         Line::from("  m        Manage custom search aliases for selected app"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Text Editing (Search, Forms, Aliases)",
+            state.theme.title(),
+        )),
+        Line::from("  Ctrl+A / Ctrl+E / Home / End   Line start / end"),
+        Line::from("  Ctrl+← / Ctrl+→                Move by word"),
+        Line::from("  Shift+←/→ / Ctrl+Shift+←/→     Select by char / word"),
+        Line::from("  Ctrl+U / Ctrl+K                Delete to start / end"),
+        Line::from("  Ctrl+W / Ctrl+Bksp / Alt+Bksp  Delete previous word"),
+        Line::from("  Ctrl+C / Ctrl+X / Ctrl+V       Copy / Cut / Paste"),
+        Line::from("  Ctrl+Z / Ctrl+Y                Undo / Redo"),
         Line::from(""),
         Line::from(Span::styled("Global", state.theme.title())),
         Line::from(format!(

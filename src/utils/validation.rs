@@ -7,8 +7,12 @@ use crate::errors::{Result, SitePierError};
 
 /// Maximum SVG file size accepted (2 MiB).
 pub const MAX_SVG_BYTES: usize = 2 * 1024 * 1024;
-/// Maximum PNG file size accepted (4 MiB).
+/// Maximum PNG / raster image file size accepted (4 MiB).
 pub const MAX_PNG_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum number of XML elements allowed in an SVG document to prevent DoS.
+pub const MAX_SVG_ELEMENTS: usize = 10_000;
+/// Maximum XML nesting depth allowed in an SVG document.
+pub const MAX_SVG_DEPTH: usize = 128;
 
 /// Validate and normalize a web application URL.
 ///
@@ -177,8 +181,9 @@ pub fn ensure_within_dir(base_dir: &Path, candidate: &Path) -> Result<PathBuf> {
 
 /// Validate that raw bytes represent a well-formed, safe SVG document.
 ///
-/// Rejects oversized files, non-SVG documents, embedded `<script>` tags,
-/// inline event handlers, `javascript:` URIs, and `<foreignObject>` elements.
+/// Rejects oversized or overly complex files, non-SVG documents, embedded `<script>` tags,
+/// any inline `on*=` event handlers, `javascript:` URIs, `<foreignObject>` elements,
+/// external XML entity declarations (XXE), and external/filesystem resource references.
 pub fn validate_svg_bytes(bytes: &[u8]) -> Result<()> {
     if bytes.is_empty() {
         return Err(SitePierError::InvalidSvg("empty SVG data".to_string()));
@@ -190,6 +195,7 @@ pub fn validate_svg_bytes(bytes: &[u8]) -> Result<()> {
     }
     let text = std::str::from_utf8(bytes)
         .map_err(|_| SitePierError::InvalidSvg("SVG is not valid UTF-8".to_string()))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
 
     let lower = text.to_ascii_lowercase();
     if !lower.contains("<svg") || !lower.contains("</svg>") {
@@ -198,21 +204,20 @@ pub fn validate_svg_bytes(bytes: &[u8]) -> Result<()> {
         ));
     }
 
-    let forbidden = [
-        "<script",
-        "javascript:",
-        "<foreignobject",
-        "onload=",
-        "onerror=",
-        "onclick=",
-        "onmouseover=",
-    ];
+    let forbidden = ["<script", "javascript:", "<foreignobject", "@import"];
     for needle in forbidden {
         if lower.contains(needle) {
             return Err(SitePierError::InvalidSvg(format!(
                 "SVG contains forbidden active/unsafe construct '{needle}'"
             )));
         }
+    }
+
+    // Reject any inline XML/DOM event handler attribute (e.g. onload=, onclick=, onerror=, onbegin=).
+    if contains_inline_event_handler(&lower) {
+        return Err(SitePierError::InvalidSvg(
+            "SVG contains forbidden inline event handler attribute (on*=)".to_string(),
+        ));
     }
 
     // Reject external XML entity declarations (XXE) while permitting benign Adobe Illustrator
@@ -230,6 +235,136 @@ pub fn validate_svg_bytes(bytes: &[u8]) -> Result<()> {
         rest = &after["<!entity".len()..];
     }
 
+    // Reject external or filesystem resource references in href / xlink:href / CSS url(...).
+    // Standard XML namespace attributes (`xmlns="..."`, `xmlns:xlink="..."`) are unaffected.
+    check_no_external_svg_refs(&lower)?;
+
+    // Enforce element count and nesting depth complexity limits.
+    check_svg_complexity(&lower)?;
+
+    Ok(())
+}
+
+fn contains_inline_event_handler(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i + 4 < bytes.len() {
+        if (bytes[i].is_ascii_whitespace() || bytes[i] == b'<')
+            && bytes.get(i + 1) == Some(&b'o')
+            && bytes.get(i + 2) == Some(&b'n')
+        {
+            let mut j = i + 3;
+            let start = j;
+            while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            if j > start + 1 {
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'=') {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn check_no_external_svg_refs(lower: &str) -> Result<()> {
+    // Check `href=` and `xlink:href=` values (only internal `#fragment` references are allowed).
+    let mut rest = lower;
+    while let Some(idx) = rest.find("href") {
+        let before_ok = idx == 0 || {
+            let b = rest.as_bytes()[idx - 1];
+            b.is_ascii_whitespace() || b == b':'
+        };
+        let after = &rest[idx + 4..];
+        if before_ok {
+            let trimmed = after.trim_start();
+            if let Some(val_part) = trimmed.strip_prefix('=') {
+                let val_part = val_part.trim_start();
+                let quote = val_part.chars().next();
+                if let Some(q @ ('"' | '\'')) = quote {
+                    if let Some(val) = val_part[1..].split(q).next() {
+                        let v = val.trim();
+                        if !v.is_empty() && !v.starts_with('#') {
+                            return Err(SitePierError::InvalidSvg(format!(
+                                "SVG contains forbidden external or filesystem reference '{v}'"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        rest = after;
+    }
+
+    // Check CSS `url(...)` values (only internal `url(#...)` references are allowed).
+    let mut css_rest = lower;
+    while let Some(idx) = css_rest.find("url(") {
+        let after = &css_rest[idx + 4..];
+        if let Some(inner) = after.split(')').next() {
+            let cleaned = inner.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+            if !cleaned.is_empty() && !cleaned.starts_with('#') {
+                return Err(SitePierError::InvalidSvg(format!(
+                    "SVG CSS url() contains forbidden external reference '{cleaned}'"
+                )));
+            }
+        }
+        css_rest = after;
+    }
+
+    Ok(())
+}
+
+fn check_svg_complexity(lower: &str) -> Result<()> {
+    let mut elements = 0usize;
+    let mut depth = 0usize;
+    let mut i = 0;
+    let bytes = lower.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if bytes.get(i + 1) == Some(&b'!') || bytes.get(i + 1) == Some(&b'?') {
+                // Skip comments, DOCTYPE, CDATA, XML declarations.
+                if lower[i..].starts_with("<!--") {
+                    if let Some(end) = lower[i + 4..].find("-->") {
+                        i += 4 + end + 3;
+                        continue;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if bytes.get(i + 1) == Some(&b'/') {
+                depth = depth.saturating_sub(1);
+                i += 2;
+                continue;
+            }
+            elements += 1;
+            if elements > MAX_SVG_ELEMENTS {
+                return Err(SitePierError::InvalidSvg(format!(
+                    "SVG exceeds maximum element complexity limit ({MAX_SVG_ELEMENTS} elements)"
+                )));
+            }
+            // Locate closing '>' of this opening tag to check self-closing `/>`.
+            if let Some(rel_end) = lower[i + 1..].find('>') {
+                let tag_body = &lower[i + 1..i + 1 + rel_end];
+                if !tag_body.trim_end().ends_with('/') {
+                    depth += 1;
+                    if depth > MAX_SVG_DEPTH {
+                        return Err(SitePierError::InvalidSvg(format!(
+                            "SVG exceeds maximum nesting depth ({MAX_SVG_DEPTH})"
+                        )));
+                    }
+                }
+                i += 1 + rel_end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
     Ok(())
 }
 

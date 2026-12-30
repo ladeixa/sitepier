@@ -5,7 +5,8 @@ use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 
 use crate::app::SitePierApp;
-use crate::catalog::{CatalogEntry, CatalogOrigin, IconSource};
+use crate::catalog::{CatalogEntry, CatalogOrigin};
+use crate::installer::icons::icon_source_from_user_input;
 use crate::installer::self_desktop::{
     inspect_self_desktop, install_self_desktop, remove_self_desktop,
 };
@@ -93,7 +94,7 @@ pub enum Commands {
         /// Comma-separated custom search aliases
         #[arg(short, long)]
         aliases: Option<String>,
-        /// Optional local icon path (SVG or PNG) or remote icon URL
+        /// Optional icon source: local SVG/PNG/JPEG/WebP path, HTTPS URL, raw inline <svg>, or data:image/... URI
         #[arg(short, long)]
         icon: Option<String>,
         /// Optional preferred browser ID
@@ -366,9 +367,9 @@ pub fn run_command(app: &mut SitePierApp, cmd: Commands) -> Result<()> {
             };
             let icon_raw = match icon {
                 Some(i) => i,
-                None if interactive => {
-                    prompt_line("Icon local file path or HTTPS URL (optional): ")?
-                }
+                None if interactive => prompt_line(
+                    "Icon source (local path, HTTPS URL, inline <svg>, or data: URI; optional): ",
+                )?,
                 None => String::new(),
             };
 
@@ -378,23 +379,7 @@ pub fn run_command(app: &mut SitePierApp, cmd: Commands) -> Result<()> {
                 .filter(|s| !s.is_empty())
                 .collect();
 
-            let icon_trimmed = icon_raw.trim();
-            let icon_source =
-                if icon_trimmed.starts_with("http://") || icon_trimmed.starts_with("https://") {
-                    IconSource {
-                        primary_url: Some(icon_trimmed.to_string()),
-                        source_label: format!("Custom remote icon ({icon_trimmed})"),
-                        ..IconSource::default()
-                    }
-                } else if !icon_trimmed.is_empty() {
-                    IconSource {
-                        local_path: Some(icon_trimmed.to_string()),
-                        source_label: format!("Custom local icon ({icon_trimmed})"),
-                        ..IconSource::default()
-                    }
-                } else {
-                    IconSource::default()
-                };
+            let icon_source = icon_source_from_user_input(&icon_raw, None)?;
 
             let entry = CatalogEntry {
                 id: slugify_app_id(&name),

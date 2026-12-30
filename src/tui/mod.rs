@@ -1,4 +1,6 @@
+pub mod clipboard;
 pub mod events;
+pub mod input;
 pub mod layout;
 pub mod state;
 pub mod theme;
@@ -10,7 +12,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -20,7 +22,8 @@ use ratatui::Terminal;
 
 use crate::app::SitePierApp;
 use crate::installer::manager::InstallReport;
-use crate::tui::events::{handle_key, AsyncJob};
+use crate::tui::clipboard::SystemClipboard;
+use crate::tui::events::{handle_key, handle_paste, AsyncJob};
 use crate::tui::state::{NoticeLevel, TuiState};
 
 type TuiTerminal = Terminal<CrosstermBackend<Stdout>>;
@@ -30,8 +33,8 @@ enum JobResult {
 }
 
 /// Launch the interactive Ratatui terminal interface with safe terminal restoration
-/// on normal exit, interrupt, or panic, plus non-blocking background execution for
-/// network downloads and icon conversions.
+/// on normal exit, interrupt, or panic, bracketed paste support, plus non-blocking
+/// background execution for network downloads and icon conversions.
 pub fn run_tui(app: SitePierApp) -> Result<()> {
     install_panic_hook();
     let mut terminal = setup_terminal()?;
@@ -47,6 +50,7 @@ pub fn run_tui(app: SitePierApp) -> Result<()> {
 
 fn event_loop(terminal: &mut TuiTerminal, state: &mut TuiState) -> Result<()> {
     let (tx, rx) = mpsc::channel::<JobResult>();
+    let mut clipboard = SystemClipboard::new();
 
     loop {
         state.tick();
@@ -95,13 +99,19 @@ fn event_loop(terminal: &mut TuiTerminal, state: &mut TuiState) -> Result<()> {
 
         // Poll with a short timeout so notifications expire and background jobs report promptly.
         if event::poll(Duration::from_millis(80))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind != KeyEventKind::Press {
-                    continue;
+            match event::read()? {
+                Event::Key(key) => {
+                    if key.kind != KeyEventKind::Press {
+                        continue;
+                    }
+                    if let Some(job) = handle_key(state, key, &mut clipboard) {
+                        spawn_background_job(state, job, tx.clone());
+                    }
                 }
-                if let Some(job) = handle_key(state, key) {
-                    spawn_background_job(state, job, tx.clone());
+                Event::Paste(text) => {
+                    handle_paste(state, &text);
                 }
+                _ => {}
             }
         }
     }
@@ -167,7 +177,7 @@ fn spawn_background_job(state: &TuiState, job: AsyncJob, tx: mpsc::Sender<JobRes
 fn setup_terminal() -> Result<TuiTerminal> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
@@ -176,7 +186,11 @@ fn setup_terminal() -> Result<TuiTerminal> {
 
 fn restore_terminal(terminal: &mut TuiTerminal) -> Result<()> {
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        DisableBracketedPaste,
+        LeaveAlternateScreen
+    )?;
     terminal.show_cursor()?;
     Ok(())
 }
@@ -186,7 +200,7 @@ fn install_panic_hook() {
     std::panic::set_hook(Box::new(move |panic_info| {
         let _ = disable_raw_mode();
         let mut stdout = io::stdout();
-        let _ = execute!(stdout, LeaveAlternateScreen);
+        let _ = execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen);
         let _ = crossterm::execute!(stdout, crossterm::cursor::Show);
         original_hook(panic_info);
     }));

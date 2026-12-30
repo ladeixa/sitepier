@@ -2,6 +2,8 @@ use std::time::{Duration, Instant};
 
 use crate::app::SitePierApp;
 use crate::catalog::CatalogEntry;
+use crate::installer::icons::{inspect_icon_input, IconInputPreview};
+use crate::tui::input::TextInput;
 use crate::tui::theme::Theme;
 
 /// Which main dashboard section currently holds keyboard focus.
@@ -65,21 +67,30 @@ pub enum Modal {
     RemoveAllConfirm {
         count: usize,
     },
-    AppForm(AppFormState),
+    AppForm(Box<AppFormState>),
     AliasManager(AliasManagerState),
     Settings(SettingsState),
     Help,
+}
+
+/// Live icon-source validation state inside the Add / Edit Application modal.
+#[derive(Debug, Clone)]
+pub enum IconValidationState {
+    Empty,
+    Valid(IconInputPreview),
+    Invalid(String),
 }
 
 /// Form state used for both "Add Custom Website" and "Edit Application".
 #[derive(Debug, Clone)]
 pub struct AppFormState {
     pub editing_id: Option<String>,
-    pub name: String,
-    pub url: String,
-    pub description: String,
-    pub aliases: String,
-    pub icon_source: String,
+    pub name: TextInput,
+    pub url: TextInput,
+    pub description: TextInput,
+    pub aliases: TextInput,
+    pub icon_source: TextInput,
+    pub icon_validation: IconValidationState,
     /// 0 = Default browser, 1..=N = specific detected browser index (idx - 1)
     pub browser_choice: usize,
     pub install_after_save: bool,
@@ -94,11 +105,12 @@ impl AppFormState {
     pub fn new_custom() -> Self {
         Self {
             editing_id: None,
-            name: String::new(),
-            url: "https://".to_string(),
-            description: String::new(),
-            aliases: String::new(),
-            icon_source: String::new(),
+            name: TextInput::new(""),
+            url: TextInput::new("https://"),
+            description: TextInput::new(""),
+            aliases: TextInput::new(""),
+            icon_source: TextInput::new("").with_preserve_newlines(true),
+            icon_validation: IconValidationState::Empty,
             browser_choice: 0,
             install_after_save: true,
             active_field: 0,
@@ -108,12 +120,7 @@ impl AppFormState {
 
     pub fn edit_existing(app: &SitePierApp, entry: &CatalogEntry) -> Self {
         let custom_aliases = app.aliases.custom_aliases(&entry.id).join(", ");
-        let icon_val = entry
-            .icon
-            .local_path
-            .clone()
-            .or_else(|| entry.icon.primary_url.clone())
-            .unwrap_or_default();
+        let icon_val = entry.icon.editable_source();
 
         let effective_pref = app
             .config
@@ -130,21 +137,24 @@ impl AppFormState {
             })
             .unwrap_or(0);
 
-        Self {
+        let mut form = Self {
             editing_id: Some(entry.id.clone()),
-            name: entry.name.clone(),
-            url: entry.url.clone(),
-            description: entry.description.clone(),
-            aliases: custom_aliases,
-            icon_source: icon_val,
+            name: TextInput::new(entry.name.clone()),
+            url: TextInput::new(entry.url.clone()),
+            description: TextInput::new(entry.description.clone()),
+            aliases: TextInput::new(custom_aliases),
+            icon_source: TextInput::new(icon_val).with_preserve_newlines(true),
+            icon_validation: IconValidationState::Empty,
             browser_choice,
             install_after_save: app.registry.is_installed(&entry.id),
             active_field: 0,
             error: None,
-        }
+        };
+        form.refresh_icon_validation();
+        form
     }
 
-    pub fn active_text_mut(&mut self) -> Option<&mut String> {
+    pub fn active_input_mut(&mut self) -> Option<&mut TextInput> {
         match self.active_field {
             0 => Some(&mut self.name),
             1 => Some(&mut self.url),
@@ -154,6 +164,14 @@ impl AppFormState {
             _ => None,
         }
     }
+
+    pub fn refresh_icon_validation(&mut self) {
+        self.icon_validation = match inspect_icon_input(self.icon_source.value()) {
+            Ok(None) => IconValidationState::Empty,
+            Ok(Some(preview)) => IconValidationState::Valid(preview),
+            Err(err) => IconValidationState::Invalid(err.to_string()),
+        };
+    }
 }
 
 /// Interactive alias management modal state.
@@ -162,7 +180,7 @@ pub struct AliasManagerState {
     pub app_id: String,
     pub selected: usize,
     pub input_mode: AliasInputMode,
-    pub input_buf: String,
+    pub input: TextInput,
     pub error: Option<String>,
 }
 
@@ -195,7 +213,7 @@ pub struct TuiState {
     pub app: SitePierApp,
     pub theme: Theme,
     pub focus: FocusPane,
-    pub search_query: String,
+    pub search_input: TextInput,
     pub catalog_rows: Vec<CatalogRow>,
     pub catalog_selected: usize,
     pub installed_ids: Vec<String>,
@@ -213,7 +231,7 @@ impl TuiState {
             app,
             theme,
             focus: FocusPane::Catalog,
-            search_query: String::new(),
+            search_input: TextInput::new(""),
             catalog_rows: Vec::new(),
             catalog_selected: 0,
             installed_ids: Vec::new(),
@@ -227,10 +245,15 @@ impl TuiState {
         state
     }
 
+    pub fn search_query(&self) -> &str {
+        self.search_input.value()
+    }
+
     /// Recompute visible catalog search results and installed applications list.
     pub fn refresh_lists(&mut self) {
-        let results = self.app.search(&self.search_query);
-        let searching = !self.search_query.trim().is_empty();
+        let query = self.search_input.value();
+        let results = self.app.search(query);
+        let searching = !query.trim().is_empty();
 
         self.catalog_rows = results
             .into_iter()

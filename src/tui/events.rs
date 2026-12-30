@@ -1,7 +1,10 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::catalog::{CatalogEntry, CatalogOrigin, IconSource};
+use crate::catalog::{CatalogEntry, CatalogOrigin};
+use crate::installer::icons::icon_source_from_user_input;
 use crate::installer::InstallOptions;
+use crate::tui::clipboard::Clipboard;
+use crate::tui::input::{InputOutcome, TextInput};
 use crate::tui::state::{
     AliasInputMode, AliasManagerState, AppFormState, FocusPane, Modal, NoticeLevel, SettingsState,
     TuiState,
@@ -24,26 +27,64 @@ pub enum AsyncJob {
     },
 }
 
-/// Process a single keyboard event, optionally returning an asynchronous job to run in the background.
-pub fn handle_key(state: &mut TuiState, key: KeyEvent) -> Option<AsyncJob> {
-    // Always allow Ctrl+C to quit cleanly.
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-        state.should_quit = true;
-        return None;
+/// Process a terminal bracketed-paste event (`Event::Paste`) into whichever text field is focused.
+pub fn handle_paste(state: &mut TuiState, text: &str) {
+    if state.busy_message.is_some() {
+        return;
     }
 
-    // While a background job is running, only allow Esc/q to cancel/quit cleanly; prevent concurrent mutations.
+    match &mut state.modal {
+        Modal::None if state.focus == FocusPane::Search => {
+            if state.search_input.paste(text) {
+                state.catalog_selected = 0;
+                state.refresh_lists();
+            }
+        }
+        Modal::AppForm(form) => {
+            let field = form.active_field;
+            if let Some(input) = form.active_input_mut() {
+                if input.paste(text) {
+                    form.error = None;
+                    if field == 4 {
+                        form.refresh_icon_validation();
+                    }
+                }
+            }
+        }
+        Modal::AliasManager(am) if am.input_mode != AliasInputMode::Browse => {
+            if am.input.paste(text) {
+                am.error = None;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Process a single keyboard event, optionally returning an asynchronous job to run in the background.
+pub fn handle_key(
+    state: &mut TuiState,
+    key: KeyEvent,
+    clipboard: &mut dyn Clipboard,
+) -> Option<AsyncJob> {
+    // While a background job is running, only allow Ctrl+C / q to exit cleanly; prevent concurrent mutations.
     if state.busy_message.is_some() {
-        if key.code == KeyCode::Char('q') {
+        if (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c'))
+            || key.code == KeyCode::Char('q')
+        {
             state.should_quit = true;
         }
         return None;
     }
 
-    // Route event to active modal first.
+    // Route event to active modal first so text inputs receive Ctrl+C (when selecting), Ctrl+V,
+    // Ctrl+X, Ctrl+Z, Ctrl+A/E/U/K/W, etc. before global shortcuts.
     match &state.modal {
-        Modal::None => handle_dashboard_key(state, key),
+        Modal::None => handle_dashboard_key(state, key, clipboard),
         Modal::Help => {
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                state.should_quit = true;
+                return None;
+            }
             if matches!(
                 key.code,
                 KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter
@@ -56,8 +97,8 @@ pub fn handle_key(state: &mut TuiState, key: KeyEvent) -> Option<AsyncJob> {
         Modal::InstallConfirm { .. } => handle_install_modal_key(state, key),
         Modal::RemoveConfirm { .. } => handle_remove_modal_key(state, key),
         Modal::RemoveAllConfirm { .. } => handle_remove_all_modal_key(state, key),
-        Modal::AppForm(_) => handle_app_form_key(state, key),
-        Modal::AliasManager(_) => handle_alias_modal_key(state, key),
+        Modal::AppForm(_) => handle_app_form_key(state, key, clipboard),
+        Modal::AliasManager(_) => handle_alias_modal_key(state, key, clipboard),
         Modal::Settings(_) => handle_settings_modal_key(state, key),
     }
 }
@@ -73,9 +114,18 @@ fn matches_binding(key: KeyEvent, binding: &str) -> bool {
     }
 }
 
-fn handle_dashboard_key(state: &mut TuiState, key: KeyEvent) -> Option<AsyncJob> {
+fn handle_dashboard_key(
+    state: &mut TuiState,
+    key: KeyEvent,
+    clipboard: &mut dyn Clipboard,
+) -> Option<AsyncJob> {
     if state.focus == FocusPane::Search {
-        return handle_search_input_key(state, key);
+        return handle_search_input_key(state, key, clipboard);
+    }
+
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        state.should_quit = true;
+        return None;
     }
 
     let kb = state.app.config.keybindings.clone();
@@ -97,14 +147,14 @@ fn handle_dashboard_key(state: &mut TuiState, key: KeyEvent) -> Option<AsyncJob>
         return None;
     }
     if matches_binding(key, &kb.add) {
-        state.modal = Modal::AppForm(AppFormState::new_custom());
+        state.modal = Modal::AppForm(Box::new(AppFormState::new_custom()));
         return None;
     }
 
     match key.code {
         KeyCode::Esc => {
-            if !state.search_query.is_empty() {
-                state.search_query.clear();
+            if !state.search_input.is_empty() {
+                state.search_input.clear();
                 state.refresh_lists();
             } else {
                 state.notification = None;
@@ -134,7 +184,7 @@ fn handle_dashboard_key(state: &mut TuiState, key: KeyEvent) -> Option<AsyncJob>
         }
         KeyCode::Enter => {
             if state.is_add_custom_selected() {
-                state.modal = Modal::AppForm(AppFormState::new_custom());
+                state.modal = Modal::AppForm(Box::new(AppFormState::new_custom()));
             } else if let Some(app_id) = state.active_app_id() {
                 state.modal = Modal::Details { app_id };
             }
@@ -146,7 +196,7 @@ fn handle_dashboard_key(state: &mut TuiState, key: KeyEvent) -> Option<AsyncJob>
                     app_id,
                     selected: 0,
                     input_mode: AliasInputMode::Browse,
-                    input_buf: String::new(),
+                    input: TextInput::new(""),
                     error: None,
                 });
             }
@@ -180,7 +230,8 @@ fn handle_dashboard_key(state: &mut TuiState, key: KeyEvent) -> Option<AsyncJob>
     if matches_binding(key, &kb.edit) {
         if let Some(app_id) = state.active_app_id() {
             if let Some(entry) = state.app.catalog.get(&app_id).cloned() {
-                state.modal = Modal::AppForm(AppFormState::edit_existing(&state.app, &entry));
+                state.modal =
+                    Modal::AppForm(Box::new(AppFormState::edit_existing(&state.app, &entry)));
             }
         }
         return None;
@@ -189,32 +240,49 @@ fn handle_dashboard_key(state: &mut TuiState, key: KeyEvent) -> Option<AsyncJob>
     None
 }
 
-fn handle_search_input_key(state: &mut TuiState, key: KeyEvent) -> Option<AsyncJob> {
+fn handle_search_input_key(
+    state: &mut TuiState,
+    key: KeyEvent,
+    clipboard: &mut dyn Clipboard,
+) -> Option<AsyncJob> {
     match key.code {
         KeyCode::Esc => {
-            state.search_query.clear();
+            state.search_input.clear();
             state.refresh_lists();
             state.focus = FocusPane::Catalog;
+            return None;
         }
         KeyCode::Enter | KeyCode::Down | KeyCode::Tab => {
+            state.search_input.clear_selection();
             state.focus = FocusPane::Catalog;
-        }
-        KeyCode::Backspace => {
-            state.search_query.pop();
-            state.catalog_selected = 0;
-            state.refresh_lists();
-        }
-        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-            state.search_query.push(c);
-            state.catalog_selected = 0;
-            state.refresh_lists();
+            return None;
         }
         _ => {}
+    }
+
+    match state.search_input.handle_key(key, clipboard) {
+        InputOutcome::Changed => {
+            state.catalog_selected = 0;
+            state.refresh_lists();
+        }
+        InputOutcome::Copied => {
+            state.notify(NoticeLevel::Info, "Copied to clipboard.");
+        }
+        InputOutcome::Consumed => {}
+        InputOutcome::Unhandled => {
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                state.should_quit = true;
+            }
+        }
     }
     None
 }
 
 fn handle_details_key(state: &mut TuiState, key: KeyEvent) -> Option<AsyncJob> {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        state.should_quit = true;
+        return None;
+    }
     let app_id = match &state.modal {
         Modal::Details { app_id } => app_id.clone(),
         _ => return None,
@@ -243,7 +311,7 @@ fn handle_details_key(state: &mut TuiState, key: KeyEvent) -> Option<AsyncJob> {
     }
     if matches_binding(key, &kb.edit) {
         if let Some(entry) = state.app.catalog.get(&app_id).cloned() {
-            state.modal = Modal::AppForm(AppFormState::edit_existing(&state.app, &entry));
+            state.modal = Modal::AppForm(Box::new(AppFormState::edit_existing(&state.app, &entry)));
         }
         return None;
     }
@@ -252,7 +320,7 @@ fn handle_details_key(state: &mut TuiState, key: KeyEvent) -> Option<AsyncJob> {
             app_id,
             selected: 0,
             input_mode: AliasInputMode::Browse,
-            input_buf: String::new(),
+            input: TextInput::new(""),
             error: None,
         });
     }
@@ -276,6 +344,10 @@ fn open_install_modal(state: &mut TuiState, app_id: String) {
 }
 
 fn handle_install_modal_key(state: &mut TuiState, key: KeyEvent) -> Option<AsyncJob> {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        state.should_quit = true;
+        return None;
+    }
     let (app_id, mut browser_idx, mut refresh_icon, is_reinstall) = match &state.modal {
         Modal::InstallConfirm {
             app_id,
@@ -364,6 +436,10 @@ fn handle_install_modal_key(state: &mut TuiState, key: KeyEvent) -> Option<Async
 }
 
 fn handle_remove_modal_key(state: &mut TuiState, key: KeyEvent) -> Option<AsyncJob> {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        state.should_quit = true;
+        return None;
+    }
     let app_id = match &state.modal {
         Modal::RemoveConfirm { app_id } => app_id.clone(),
         _ => return None,
@@ -397,6 +473,10 @@ fn handle_remove_modal_key(state: &mut TuiState, key: KeyEvent) -> Option<AsyncJ
 }
 
 fn handle_remove_all_modal_key(state: &mut TuiState, key: KeyEvent) -> Option<AsyncJob> {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        state.should_quit = true;
+        return None;
+    }
     match key.code {
         KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
             state.modal = Modal::None;
@@ -424,9 +504,13 @@ fn handle_remove_all_modal_key(state: &mut TuiState, key: KeyEvent) -> Option<As
     None
 }
 
-fn handle_app_form_key(state: &mut TuiState, key: KeyEvent) -> Option<AsyncJob> {
+fn handle_app_form_key(
+    state: &mut TuiState,
+    key: KeyEvent,
+    clipboard: &mut dyn Clipboard,
+) -> Option<AsyncJob> {
     let mut form = match &state.modal {
-        Modal::AppForm(f) => f.clone(),
+        Modal::AppForm(f) => (**f).clone(),
         _ => return None,
     };
 
@@ -444,17 +528,32 @@ fn handle_app_form_key(state: &mut TuiState, key: KeyEvent) -> Option<AsyncJob> 
             return None;
         }
         KeyCode::Tab | KeyCode::Down => {
+            if let Some(inp) = form.active_input_mut() {
+                inp.clear_selection();
+            }
             form.active_field = (form.active_field + 1) % AppFormState::FIELD_COUNT;
+            state.modal = Modal::AppForm(Box::new(form));
+            return None;
         }
         KeyCode::BackTab | KeyCode::Up => {
+            if let Some(inp) = form.active_input_mut() {
+                inp.clear_selection();
+            }
             form.active_field = if form.active_field == 0 {
                 AppFormState::FIELD_COUNT - 1
             } else {
                 form.active_field - 1
             };
+            state.modal = Modal::AppForm(Box::new(form));
+            return None;
         }
         KeyCode::Enter => {
+            if let Some(inp) = form.active_input_mut() {
+                inp.clear_selection();
+            }
             form.active_field = (form.active_field + 1) % AppFormState::FIELD_COUNT;
+            state.modal = Modal::AppForm(Box::new(form));
+            return None;
         }
         KeyCode::Left if form.active_field == 5 => {
             let total = state.app.browsers.len() + 1;
@@ -463,47 +562,67 @@ fn handle_app_form_key(state: &mut TuiState, key: KeyEvent) -> Option<AsyncJob> 
             } else {
                 form.browser_choice - 1
             };
+            state.modal = Modal::AppForm(Box::new(form));
+            return None;
         }
         KeyCode::Right if form.active_field == 5 => {
             let total = state.app.browsers.len() + 1;
             form.browser_choice = (form.browser_choice + 1) % total;
+            state.modal = Modal::AppForm(Box::new(form));
+            return None;
         }
         KeyCode::Char(' ') if form.active_field == 6 => {
             form.install_after_save = !form.install_after_save;
-        }
-        KeyCode::Backspace => {
-            if let Some(buf) = form.active_text_mut() {
-                buf.pop();
-            }
-            form.error = None;
-        }
-        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-            if let Some(buf) = form.active_text_mut() {
-                buf.push(c);
-            }
-            form.error = None;
+            state.modal = Modal::AppForm(Box::new(form));
+            return None;
         }
         _ => {}
     }
 
-    state.modal = Modal::AppForm(form);
+    // Route all text-editing keys to the active TextInput (fields 0..=4).
+    let active_field = form.active_field;
+    if let Some(input) = form.active_input_mut() {
+        match input.handle_key(key, clipboard) {
+            InputOutcome::Changed => {
+                form.error = None;
+                if active_field == 4 {
+                    form.refresh_icon_validation();
+                }
+            }
+            InputOutcome::Copied => {
+                state.notify(NoticeLevel::Info, "Copied to clipboard.");
+            }
+            InputOutcome::Consumed => {}
+            InputOutcome::Unhandled => {
+                if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                    state.should_quit = true;
+                    return None;
+                }
+            }
+        }
+    } else if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        state.should_quit = true;
+        return None;
+    }
+
+    state.modal = Modal::AppForm(Box::new(form));
     None
 }
 
 fn submit_app_form(state: &mut TuiState, mut form: AppFormState) -> Option<AsyncJob> {
-    let valid_name = match validate_app_name(&form.name) {
+    let valid_name = match validate_app_name(form.name.value()) {
         Ok(n) => n,
         Err(e) => {
             form.error = Some(e.to_string());
-            state.modal = Modal::AppForm(form);
+            state.modal = Modal::AppForm(Box::new(form));
             return None;
         }
     };
-    let valid_url = match validate_url(&form.url) {
+    let valid_url = match validate_url(form.url.value()) {
         Ok(u) => u.to_string(),
         Err(e) => {
             form.error = Some(e.to_string());
-            state.modal = Modal::AppForm(form);
+            state.modal = Modal::AppForm(Box::new(form));
             return None;
         }
     };
@@ -515,12 +634,13 @@ fn submit_app_form(state: &mut TuiState, mut form: AppFormState) -> Option<Async
     if app_id.is_empty() {
         form.error =
             Some("Application name must contain at least one ASCII letter or digit.".to_string());
-        state.modal = Modal::AppForm(form);
+        state.modal = Modal::AppForm(Box::new(form));
         return None;
     }
 
     let custom_aliases: Vec<String> = form
         .aliases
+        .value()
         .split(',')
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -542,48 +662,25 @@ fn submit_app_form(state: &mut TuiState, mut form: AppFormState) -> Option<Async
         .and_then(|id| state.app.catalog.get(id))
         .cloned();
 
-    let icon_trimmed = form.icon_source.trim();
-    let icon_source = if icon_trimmed.starts_with("http://") || icon_trimmed.starts_with("https://")
-    {
-        if let Err(e) = validate_url(icon_trimmed) {
-            form.error = Some(format!("Invalid icon URL: {e}"));
-            state.modal = Modal::AppForm(form);
+    let icon_source = match icon_source_from_user_input(
+        form.icon_source.value(),
+        existing_entry.as_ref().map(|e| &e.icon),
+    ) {
+        Ok(src) => src,
+        Err(err) => {
+            // Preserve user's entered source and show clear, specific validation error.
+            form.refresh_icon_validation();
+            form.error = Some(err.to_string());
+            state.modal = Modal::AppForm(Box::new(form));
             return None;
         }
-        IconSource {
-            primary_url: Some(icon_trimmed.to_string()),
-            fallback_urls: existing_entry
-                .as_ref()
-                .map(|e| e.icon.fallback_urls.clone())
-                .unwrap_or_default(),
-            local_path: None,
-            source_label: existing_entry
-                .as_ref()
-                .filter(|e| e.icon.primary_url.as_deref() == Some(icon_trimmed))
-                .map(|e| e.icon.source_label.clone())
-                .unwrap_or_else(|| format!("Custom remote icon ({icon_trimmed})")),
-            fallback_accent: existing_entry
-                .as_ref()
-                .map(|e| e.icon.fallback_accent.clone())
-                .unwrap_or_else(|| "#3F51B5".to_string()),
-        }
-    } else if !icon_trimmed.is_empty() {
-        IconSource {
-            primary_url: None,
-            fallback_urls: Vec::new(),
-            local_path: Some(icon_trimmed.to_string()),
-            source_label: format!("Custom local icon ({icon_trimmed})"),
-            fallback_accent: "#3F51B5".to_string(),
-        }
-    } else {
-        IconSource::default()
     };
 
     let entry = CatalogEntry {
         id: app_id.clone(),
         name: valid_name.clone(),
         url: valid_url,
-        description: form.description.trim().to_string(),
+        description: form.description.value().trim().to_string(),
         aliases: existing_entry
             .as_ref()
             .map(|e| e.aliases.clone())
@@ -645,13 +742,17 @@ fn submit_app_form(state: &mut TuiState, mut form: AppFormState) -> Option<Async
         }
         Err(err) => {
             form.error = Some(err.to_string());
-            state.modal = Modal::AppForm(form);
+            state.modal = Modal::AppForm(Box::new(form));
         }
     }
     None
 }
 
-fn handle_alias_modal_key(state: &mut TuiState, key: KeyEvent) -> Option<AsyncJob> {
+fn handle_alias_modal_key(
+    state: &mut TuiState,
+    key: KeyEvent,
+    clipboard: &mut dyn Clipboard,
+) -> Option<AsyncJob> {
     let mut am = match &state.modal {
         Modal::AliasManager(a) => a.clone(),
         _ => return None,
@@ -666,70 +767,73 @@ fn handle_alias_modal_key(state: &mut TuiState, key: KeyEvent) -> Option<AsyncJo
     let effective = state.app.aliases.effective_aliases(&am.app_id, &builtin);
 
     match &am.input_mode {
-        AliasInputMode::Browse => match key.code {
-            KeyCode::Esc => {
-                state.modal = Modal::None;
+        AliasInputMode::Browse => {
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                state.should_quit = true;
                 return None;
             }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if !effective.is_empty() {
-                    am.selected = (am.selected + 1) % effective.len();
+            match key.code {
+                KeyCode::Esc => {
+                    state.modal = Modal::None;
+                    return None;
                 }
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                if !effective.is_empty() {
-                    am.selected = if am.selected == 0 {
-                        effective.len() - 1
-                    } else {
-                        am.selected - 1
-                    };
-                }
-            }
-            KeyCode::Char('a') => {
-                am.input_mode = AliasInputMode::Adding;
-                am.input_buf.clear();
-                am.error = None;
-            }
-            KeyCode::Char('e') => {
-                if let Some(current) = effective.get(am.selected) {
-                    am.input_mode = AliasInputMode::Editing {
-                        original: current.clone(),
-                    };
-                    am.input_buf = current.clone();
-                    am.error = None;
-                }
-            }
-            KeyCode::Char('d') => {
-                if let Some(current) = effective.get(am.selected) {
-                    match state.app.remove_alias(&am.app_id, current) {
-                        Ok(_) => {
-                            am.error = None;
-                            state.refresh_lists();
-                            state.notify(
-                                NoticeLevel::Success,
-                                format!("Removed alias '{current}'."),
-                            );
-                        }
-                        Err(e) => am.error = Some(e.to_string()),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if !effective.is_empty() {
+                        am.selected = (am.selected + 1) % effective.len();
                     }
                 }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if !effective.is_empty() {
+                        am.selected = if am.selected == 0 {
+                            effective.len() - 1
+                        } else {
+                            am.selected - 1
+                        };
+                    }
+                }
+                KeyCode::Char('a') => {
+                    am.input_mode = AliasInputMode::Adding;
+                    am.input = TextInput::new("");
+                    am.error = None;
+                }
+                KeyCode::Char('e') => {
+                    if let Some(current) = effective.get(am.selected) {
+                        am.input_mode = AliasInputMode::Editing {
+                            original: current.clone(),
+                        };
+                        am.input = TextInput::new(current.clone());
+                        am.error = None;
+                    }
+                }
+                KeyCode::Char('d') => {
+                    if let Some(current) = effective.get(am.selected) {
+                        match state.app.remove_alias(&am.app_id, current) {
+                            Ok(_) => {
+                                am.error = None;
+                                state.refresh_lists();
+                                state.notify(
+                                    NoticeLevel::Success,
+                                    format!("Removed alias '{current}'."),
+                                );
+                            }
+                            Err(e) => am.error = Some(e.to_string()),
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
-        },
+        }
         AliasInputMode::Adding => match key.code {
             KeyCode::Esc => {
                 am.input_mode = AliasInputMode::Browse;
-                am.input_buf.clear();
-            }
-            KeyCode::Backspace => {
-                am.input_buf.pop();
+                am.input.clear();
             }
             KeyCode::Enter => {
-                let candidate = am.input_buf.clone();
+                let candidate = am.input.value().to_string();
                 match state.app.add_alias(&am.app_id, &candidate) {
                     Ok(added) => {
                         am.input_mode = AliasInputMode::Browse;
-                        am.input_buf.clear();
+                        am.input = TextInput::new("");
                         am.error = None;
                         state.refresh_lists();
                         let msg = if added {
@@ -742,27 +846,33 @@ fn handle_alias_modal_key(state: &mut TuiState, key: KeyEvent) -> Option<AsyncJo
                     Err(e) => am.error = Some(e.to_string()),
                 }
             }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                am.input_buf.push(c);
-            }
-            _ => {}
+            _ => match am.input.handle_key(key, clipboard) {
+                InputOutcome::Changed => am.error = None,
+                InputOutcome::Copied => state.notify(NoticeLevel::Info, "Copied to clipboard."),
+                InputOutcome::Consumed => {}
+                InputOutcome::Unhandled => {
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        && key.code == KeyCode::Char('c')
+                    {
+                        state.should_quit = true;
+                        return None;
+                    }
+                }
+            },
         },
         AliasInputMode::Editing { original } => {
             let orig = original.clone();
             match key.code {
                 KeyCode::Esc => {
                     am.input_mode = AliasInputMode::Browse;
-                    am.input_buf.clear();
-                }
-                KeyCode::Backspace => {
-                    am.input_buf.pop();
+                    am.input = TextInput::new("");
                 }
                 KeyCode::Enter => {
-                    let replacement = am.input_buf.clone();
+                    let replacement = am.input.value().to_string();
                     match state.app.edit_alias(&am.app_id, &orig, &replacement) {
                         Ok(()) => {
                             am.input_mode = AliasInputMode::Browse;
-                            am.input_buf.clear();
+                            am.input = TextInput::new("");
                             am.error = None;
                             state.refresh_lists();
                             state.notify(
@@ -773,10 +883,19 @@ fn handle_alias_modal_key(state: &mut TuiState, key: KeyEvent) -> Option<AsyncJo
                         Err(e) => am.error = Some(e.to_string()),
                     }
                 }
-                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    am.input_buf.push(c);
-                }
-                _ => {}
+                _ => match am.input.handle_key(key, clipboard) {
+                    InputOutcome::Changed => am.error = None,
+                    InputOutcome::Copied => state.notify(NoticeLevel::Info, "Copied to clipboard."),
+                    InputOutcome::Consumed => {}
+                    InputOutcome::Unhandled => {
+                        if key.modifiers.contains(KeyModifiers::CONTROL)
+                            && key.code == KeyCode::Char('c')
+                        {
+                            state.should_quit = true;
+                            return None;
+                        }
+                    }
+                },
             }
         }
     }
@@ -786,6 +905,10 @@ fn handle_alias_modal_key(state: &mut TuiState, key: KeyEvent) -> Option<AsyncJo
 }
 
 fn handle_settings_modal_key(state: &mut TuiState, key: KeyEvent) -> Option<AsyncJob> {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        state.should_quit = true;
+        return None;
+    }
     let mut settings = match &state.modal {
         Modal::Settings(s) => s.clone(),
         _ => return None,
