@@ -42,13 +42,6 @@ pub enum ResolvedIconInput {
     LocalFile(PathBuf),
 }
 
-/// Live validation summary and optional compact terminal silhouette preview for TUI forms.
-#[derive(Debug, Clone)]
-pub struct IconInputPreview {
-    pub summary: String,
-    pub preview_rows: Vec<String>,
-}
-
 /// Result of preparing and converting an application icon for installation.
 #[derive(Debug, Clone)]
 pub struct PreparedIcon {
@@ -369,57 +362,35 @@ pub fn icon_source_from_user_input(raw: &str, existing: Option<&IconSource>) -> 
     }
 }
 
-/// Validate a user's live icon source string for instant TUI feedback and optional monochrome
-/// half-block terminal silhouette preview (uses no network requests).
-pub fn inspect_icon_input(raw: &str) -> Result<Option<IconInputPreview>> {
+/// Validate a user's live icon source string for instant TUI feedback (uses no network requests).
+pub fn inspect_icon_input(raw: &str) -> Result<Option<String>> {
     match classify_icon_source(raw)? {
         ResolvedIconInput::Empty => Ok(None),
         ResolvedIconInput::InlineSvg(svg) => {
             let normalized = normalize_svg_current_color(svg.as_bytes());
-            let (w, h, preview_rows) = svg_dimensions_and_preview(&normalized)?;
-            Ok(Some(IconInputPreview {
-                summary: format!("Inline SVG ({w}x{h}, {} bytes)", svg.len()),
-                preview_rows,
-            }))
+            let (w, h) = svg_dimensions(&normalized)?;
+            Ok(Some(format!("Inline SVG ({w}x{h}, {} bytes)", svg.len())))
         }
         ResolvedIconInput::SvgDataUri { decoded_svg, .. } => {
             let normalized = normalize_svg_current_color(&decoded_svg);
-            let (w, h, preview_rows) = svg_dimensions_and_preview(&normalized)?;
-            Ok(Some(IconInputPreview {
-                summary: format!("SVG data URI ({w}x{h})"),
-                preview_rows,
-            }))
+            let (w, h) = svg_dimensions(&normalized)?;
+            Ok(Some(format!("SVG data URI ({w}x{h})")))
         }
         ResolvedIconInput::RasterDataUri { mime, bytes } => {
-            let (png_bytes, fmt) = decode_raster_to_png(&bytes, Some(&mime))?;
-            let preview_rows = png_silhouette_preview(&png_bytes).unwrap_or_default();
-            Ok(Some(IconInputPreview {
-                summary: format!("{fmt} data URI ({} bytes)", bytes.len()),
-                preview_rows,
-            }))
+            let (_png_bytes, fmt) = decode_raster_to_png(&bytes, Some(&mime))?;
+            Ok(Some(format!("{fmt} data URI ({} bytes)", bytes.len())))
         }
-        ResolvedIconInput::RemoteUrl(url) => Ok(Some(IconInputPreview {
-            summary: format!(
-                "Remote URL ({}) — fetched on save",
-                url.host_str().unwrap_or("http")
-            ),
-            preview_rows: Vec::new(),
-        })),
+        ResolvedIconInput::RemoteUrl(url) => Ok(Some(format!(
+            "Remote URL ({}) — fetched on save",
+            url.host_str().unwrap_or("http")
+        ))),
         ResolvedIconInput::LocalFile(path) => {
             let (asset, fmt_label) = load_local_icon_file(&path)?;
-            let preview_rows = match asset {
-                RawIconAsset::Svg(bytes) => {
-                    let norm = normalize_svg_current_color(&bytes);
-                    svg_dimensions_and_preview(&norm)
-                        .map(|(_, _, rows)| rows)
-                        .unwrap_or_default()
-                }
-                RawIconAsset::Png(bytes) => png_silhouette_preview(&bytes).unwrap_or_default(),
-            };
-            Ok(Some(IconInputPreview {
-                summary: format!("Local {fmt_label} file"),
-                preview_rows,
-            }))
+            if let RawIconAsset::Svg(bytes) = asset {
+                let norm = normalize_svg_current_color(&bytes);
+                let _ = svg_dimensions(&norm)?;
+            }
+            Ok(Some(format!("Local {fmt_label} file")))
         }
     }
 }
@@ -1103,9 +1074,8 @@ pub fn verify_svg_parseable(svg_bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Render an SVG at small preview resolution (12x8 pixels -> 4 rows of 12 half-block chars)
-/// and return `(width, height, preview_lines)`.
-fn svg_dimensions_and_preview(svg_bytes: &[u8]) -> Result<(u32, u32, Vec<String>)> {
+/// Parse an SVG with hardened `usvg` options and return its positive `(width, height)`.
+fn svg_dimensions(svg_bytes: &[u8]) -> Result<(u32, u32)> {
     let opt = hardened_usvg_options();
     let tree = resvg::usvg::Tree::from_data(svg_bytes, &opt)
         .map_err(|e| SitePierError::InvalidSvg(format!("SVG parser rejected document: {e}")))?;
@@ -1116,104 +1086,7 @@ fn svg_dimensions_and_preview(svg_bytes: &[u8]) -> Result<(u32, u32, Vec<String>
             "SVG has zero width or height".to_string(),
         ));
     }
-
-    let pw = 12u32;
-    let ph = 8u32;
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(pw, ph)
-        .ok_or_else(|| SitePierError::IconConversionFailed("preview pixmap error".to_string()))?;
-    let scale = (pw as f32 / sz.width()).min(ph as f32 / sz.height());
-    let tx = (pw as f32 - sz.width() * scale) * 0.5;
-    let ty = (ph as f32 - sz.height() * scale) * 0.5;
-    resvg::render(
-        &tree,
-        resvg::tiny_skia::Transform::from_scale(scale, scale).post_translate(tx, ty),
-        &mut pixmap.as_mut(),
-    );
-
-    let rows = rgba_to_halfblock_rows(pixmap.data(), pw, ph);
-    Ok((w, h, rows))
-}
-
-fn png_silhouette_preview(png_bytes: &[u8]) -> Option<Vec<String>> {
-    let mut decoder = png::Decoder::new(Cursor::new(png_bytes));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().ok()?;
-    let info = reader.info();
-    let (w, h) = (info.width, info.height);
-    if w == 0 || h == 0 || w > MAX_RASTER_DIMENSION || h > MAX_RASTER_DIMENSION {
-        return None;
-    }
-    let mut buf = vec![0u8; reader.output_buffer_size()];
-    let out_info = reader.next_frame(&mut buf).ok()?;
-    let data = &buf[..out_info.buffer_size()];
-
-    let pw = 12u32;
-    let ph = 8u32;
-    let mut sampled = vec![0u8; (pw * ph * 4) as usize];
-    let channels = match out_info.color_type {
-        png::ColorType::Rgba => 4,
-        png::ColorType::Rgb => 3,
-        png::ColorType::GrayscaleAlpha => 2,
-        png::ColorType::Grayscale => 1,
-        _ => return None,
-    };
-
-    for py in 0..ph {
-        let sy = ((py as u64 * h as u64) / ph as u64).min((h - 1) as u64) as usize;
-        for px in 0..pw {
-            let sx = ((px as u64 * w as u64) / pw as u64).min((w - 1) as u64) as usize;
-            let src_idx = (sy * w as usize + sx) * channels;
-            let dst_idx = ((py * pw + px) * 4) as usize;
-            let (r, g, b, a) = match channels {
-                4 => (
-                    data[src_idx],
-                    data[src_idx + 1],
-                    data[src_idx + 2],
-                    data[src_idx + 3],
-                ),
-                3 => (data[src_idx], data[src_idx + 1], data[src_idx + 2], 255),
-                2 => (
-                    data[src_idx],
-                    data[src_idx],
-                    data[src_idx],
-                    data[src_idx + 1],
-                ),
-                _ => (data[src_idx], data[src_idx], data[src_idx], 255),
-            };
-            sampled[dst_idx] = r;
-            sampled[dst_idx + 1] = g;
-            sampled[dst_idx + 2] = b;
-            sampled[dst_idx + 3] = a;
-        }
-    }
-
-    Some(rgba_to_halfblock_rows(&sampled, pw, ph))
-}
-
-fn rgba_to_halfblock_rows(rgba: &[u8], w: u32, h: u32) -> Vec<String> {
-    let mut rows = Vec::new();
-    let is_filled = |x: u32, y: u32| -> bool {
-        let idx = ((y * w + x) * 4) as usize;
-        let a = rgba.get(idx + 3).copied().unwrap_or(0);
-        a >= 64
-    };
-    let mut y = 0;
-    while y + 1 < h {
-        let mut line = String::with_capacity(w as usize);
-        for x in 0..w {
-            let top = is_filled(x, y);
-            let bot = is_filled(x, y + 1);
-            line.push(match (top, bot) {
-                (true, true) => '█',
-                (true, false) => '▀',
-                (false, true) => '▄',
-                (false, false) => ' ',
-            });
-        }
-        rows.push(line);
-        y += 2;
-    }
-    rows
+    Ok((w, h))
 }
 
 /// Convert a validated SVG into a square RGBA PNG of `size x size` pixels.

@@ -108,8 +108,8 @@ fn inline_svg_current_color_and_multiline_xml_install_as_real_app_icons() {
         assert!(icon_src.inline_source.is_some());
         assert!(icon_src.local_path.is_none());
 
-        let preview = inspect_icon_input(svg_src).unwrap().unwrap();
-        assert!(!preview.preview_rows.is_empty());
+        let summary = inspect_icon_input(svg_src).unwrap().unwrap();
+        assert!(summary.contains("Inline SVG"));
 
         let entry = CatalogEntry {
             id: id.to_string(),

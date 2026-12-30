@@ -835,7 +835,7 @@ fn render_remove_all_modal(frame: &mut Frame<'_>, state: &TuiState, count: usize
 }
 
 fn render_app_form_modal(frame: &mut Frame<'_>, state: &TuiState, form: &AppFormState, area: Rect) {
-    let rect = centered_rect(82, 86, 58, 20, area);
+    let rect = centered_rect(82, 74, 58, 17, area);
     frame.render_widget(Clear, rect);
 
     let title = if form.editing_id.is_some() {
@@ -921,12 +921,9 @@ fn render_app_form_modal(frame: &mut Frame<'_>, state: &TuiState, form: &AppForm
                 state.theme.muted(),
             ),
         ]),
-        IconValidationState::Valid(preview) => Line::from(vec![
+        IconValidationState::Valid(summary) => Line::from(vec![
             Span::raw("                  "),
-            Span::styled(
-                format!("✓ {}", preview.summary),
-                state.theme.badge_installed(),
-            ),
+            Span::styled(format!("✓ {summary}"), state.theme.badge_installed()),
         ]),
         IconValidationState::Invalid(reason) => Line::from(vec![
             Span::raw("                  "),
@@ -947,25 +944,6 @@ fn render_app_form_modal(frame: &mut Frame<'_>, state: &TuiState, form: &AppForm
         text_row(4, "Icon Source:", &form.icon_source, None),
         icon_status_line,
     ];
-
-    // Show compact monochrome half-block icon preview when a local/inline/data-URI icon validates.
-    if let IconValidationState::Valid(preview) = &form.icon_validation {
-        if !preview.preview_rows.is_empty() && rect.height >= 22 {
-            for (r_idx, row_str) in preview.preview_rows.iter().enumerate() {
-                let caption = if r_idx == 0 {
-                    "  Preview:"
-                } else {
-                    "          "
-                };
-                lines.push(Line::from(vec![
-                    Span::styled(format!("        {caption}"), state.theme.muted()),
-                    Span::styled(" │", state.theme.border(false)),
-                    Span::styled(row_str.clone(), Style::default().fg(state.theme.primary)),
-                    Span::styled("│", state.theme.border(false)),
-                ]));
-            }
-        }
-    }
 
     lines.push(static_row(
         5,

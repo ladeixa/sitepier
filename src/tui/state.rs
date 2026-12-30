@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use crate::app::SitePierApp;
 use crate::catalog::CatalogEntry;
-use crate::installer::icons::{inspect_icon_input, IconInputPreview};
+use crate::installer::icons::inspect_icon_input;
 use crate::tui::input::TextInput;
 use crate::tui::theme::Theme;
 
@@ -77,7 +77,7 @@ pub enum Modal {
 #[derive(Debug, Clone)]
 pub enum IconValidationState {
     Empty,
-    Valid(IconInputPreview),
+    Valid(String),
     Invalid(String),
 }
 
@@ -168,7 +168,7 @@ impl AppFormState {
     pub fn refresh_icon_validation(&mut self) {
         self.icon_validation = match inspect_icon_input(self.icon_source.value()) {
             Ok(None) => IconValidationState::Empty,
-            Ok(Some(preview)) => IconValidationState::Valid(preview),
+            Ok(Some(summary)) => IconValidationState::Valid(summary),
             Err(err) => IconValidationState::Invalid(err.to_string()),
         };
     }
